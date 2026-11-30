@@ -76,3 +76,41 @@ echo "----------------------------------------------------------------"
 echo "Installed Dependencies:"
 uv pip list --format=columns
 echo "----------------------------------------------------------------"
+
+# XLA uses the first ptxas it finds on PATH before checking the ptxas that pip
+# installs (e.g. nvidia-cuda-nvcc), without comparing versions. Container images
+# often put an older CUDA toolkit's bin/ on PATH, causing ptxas to fail on newer
+# PTX versions emitted by pip-installed packages (e.g. Triton, cuEquivariance).
+# Prepend pip's ptxas directory to GITHUB_PATH so subsequent steps use it first.
+nvcc_bin=$(python3 - <<'EOF'
+import os
+import re
+
+try:
+  import nvidia
+except ImportError:
+  pass
+else:
+  for root in nvidia.__path__:
+    if not os.path.isdir(root):
+      continue
+    entries = os.listdir(root)
+    cu_dirs = sorted(
+        (d for d in entries if re.fullmatch(r"cu\d+", d)),
+        key=lambda d: int(d[2:]),
+        reverse=True,
+    )
+    for subdir in (*cu_dirs, "cuda_nvcc"):
+      path = os.path.join(root, subdir, "bin")
+      if os.access(os.path.join(path, "ptxas"), os.X_OK):
+        print(path)
+        raise SystemExit(0)
+EOF
+)
+if [[ -n "${nvcc_bin}" ]]; then
+  echo "Using pip-installed ptxas from ${nvcc_bin}:" \
+    "$("${nvcc_bin}/ptxas" --version | sed -n '/release/p')"
+  if [[ -n "${GITHUB_PATH:-}" ]]; then
+    echo "${nvcc_bin}" >> "${GITHUB_PATH}"
+  fi
+fi
