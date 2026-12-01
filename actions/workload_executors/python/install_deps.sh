@@ -21,6 +21,7 @@
 # PROJECT_PATH (REQUIRED): Path to the project directory, relative to repo root.
 # EXTRAS (OPTIONAL): Base comma-separated list of extras.
 # EXTRAS_HW (OPTIONAL): Comma-separated list of hardware-specific extras. This list is appended to extras.
+# GITHUB_OUTPUT (OPTIONAL): Path to the GitHub Actions step output file; receives `nvcc_bin` if pip-installed ptxas is found.
 
 set -euo pipefail
 
@@ -81,36 +82,48 @@ echo "----------------------------------------------------------------"
 # installs (e.g. nvidia-cuda-nvcc), without comparing versions. Container images
 # often put an older CUDA toolkit's bin/ on PATH, causing ptxas to fail on newer
 # PTX versions emitted by pip-installed packages (e.g. Triton, cuEquivariance).
-# Prepend pip's ptxas directory to GITHUB_PATH so subsequent steps use it first.
+# Export pip's ptxas directory via GITHUB_OUTPUT so the benchmark step can
+# prepend it to PATH without mutating PATH for unrelated job steps.
 nvcc_bin=$(python3 - <<'EOF'
 import os
 import re
+import sys
+
+if sys.path and sys.path[0] == "":
+  sys.path.pop(0)
 
 try:
   import nvidia
 except ImportError:
   pass
 else:
-  for root in nvidia.__path__:
+  candidates = []
+  for root in getattr(nvidia, "__path__", ()):
     if not os.path.isdir(root):
       continue
-    entries = os.listdir(root)
-    cu_dirs = sorted(
-        (d for d in entries if re.fullmatch(r"cu\d+", d)),
-        key=lambda d: int(d[2:]),
-        reverse=True,
-    )
-    for subdir in (*cu_dirs, "cuda_nvcc"):
-      path = os.path.join(root, subdir, "bin")
-      if os.access(os.path.join(path, "ptxas"), os.X_OK):
-        print(path)
-        raise SystemExit(0)
+    for entry in os.listdir(root):
+      if m := re.fullmatch(r"cu(\d+)", entry):
+        priority = (1, int(m.group(1)))
+      elif entry == "cuda_nvcc":
+        priority = (0, 0)
+      else:
+        continue
+      path = os.path.join(root, entry, "bin")
+      ptxas = os.path.join(path, "ptxas")
+      if os.path.isfile(ptxas) and os.access(ptxas, os.X_OK):
+        candidates.append((priority, path))
+  if candidates:
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    print(candidates[0][1])
 EOF
 )
 if [[ -n "${nvcc_bin}" ]]; then
-  echo "Using pip-installed ptxas from ${nvcc_bin}:" \
-    "$("${nvcc_bin}/ptxas" --version | sed -n '/release/p')"
-  if [[ -n "${GITHUB_PATH:-}" ]]; then
-    echo "${nvcc_bin}" >> "${GITHUB_PATH}"
+  if ptxas_version=$("${nvcc_bin}/ptxas" --version | sed -n '/release/p'); then
+    echo "Using pip-installed ptxas from ${nvcc_bin}: ${ptxas_version}"
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+      echo "nvcc_bin=${nvcc_bin}" >> "${GITHUB_OUTPUT}"
+    fi
+  else
+    echo "Warning: Found pip-installed ptxas at ${nvcc_bin}, but failed to run --version; leaving PATH unchanged." >&2
   fi
 fi
