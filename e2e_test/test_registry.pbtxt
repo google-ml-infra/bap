@@ -29,7 +29,7 @@ benchmarks {
   environment_configs {
     id: "cpu_standard"
     runner_label: "linux-x86-n4-16"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:f3b96c5ae6ad8e1354693a45f920ea19f28f6bc5d8c5896de20832569c715d00",
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449",
   }
   metrics {
     name: "wall_time"
@@ -65,7 +65,7 @@ benchmarks {
   environment_configs {
     id: "cpu_standard"
     runner_label: "linux-x86-n4-16"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:f3b96c5ae6ad8e1354693a45f920ea19f28f6bc5d8c5896de20832569c715d00",
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449",
   }
   metrics {
     name: "wall_time"
@@ -101,7 +101,7 @@ benchmarks {
   environment_configs {
     id: "cpu_standard"
     runner_label: "linux-x86-n4-16"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:f3b96c5ae6ad8e1354693a45f920ea19f28f6bc5d8c5896de20832569c715d00",
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449",
   }
   metrics {
     name: "wall_time"
@@ -134,7 +134,7 @@ benchmarks {
   environment_configs {
     id: "cpu_standard"
     runner_label: "linux-x86-n4-16"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:f3b96c5ae6ad8e1354693a45f920ea19f28f6bc5d8c5896de20832569c715d00",
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449",
   }
   metrics {
     pattern: "wall_.*"
