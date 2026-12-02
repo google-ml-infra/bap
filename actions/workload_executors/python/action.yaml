@@ -76,6 +76,7 @@ runs:
         echo "::endgroup::"
 
     - name: Install dependencies
+      id: install_deps
       shell: bash
       env:
         PROJECT_PATH: ${{ inputs.project_path }}
@@ -99,6 +100,7 @@ runs:
       env:
         SCRIPT: ${{ inputs.script_path }}
         ARGS: "${{ inputs.runtime_flags }} ${{ inputs.runtime_flags_hw }}"
+        NVCC_BIN: ${{ steps.install_deps.outputs.nvcc_bin }}
       run: |
         echo "::group::Run benchmark script"
         set -euo pipefail
@@ -106,6 +108,10 @@ runs:
         VENV_DIR="$GITHUB_WORKSPACE/.venv"
         if [ -d "$VENV_DIR" ]; then
           source "$VENV_DIR/bin/activate"
+        fi
+
+        if [[ -n "$NVCC_BIN" ]]; then
+          export PATH="$NVCC_BIN:$PATH"
         fi
 
         export PYTHONPATH="$GITHUB_WORKSPACE/user_repo"

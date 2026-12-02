@@ -21,6 +21,7 @@
 # PROJECT_PATH (REQUIRED): Path to the project directory, relative to repo root.
 # EXTRAS (OPTIONAL): Base comma-separated list of extras.
 # EXTRAS_HW (OPTIONAL): Comma-separated list of hardware-specific extras. This list is appended to extras.
+# GITHUB_OUTPUT (OPTIONAL): Path to the GitHub Actions step output file; receives `nvcc_bin` if pip-installed ptxas is found.
 
 set -euo pipefail
 
@@ -76,3 +77,53 @@ echo "----------------------------------------------------------------"
 echo "Installed Dependencies:"
 uv pip list --format=columns
 echo "----------------------------------------------------------------"
+
+# XLA uses the first ptxas it finds on PATH before checking the ptxas that pip
+# installs (e.g. nvidia-cuda-nvcc), without comparing versions. Container images
+# often put an older CUDA toolkit's bin/ on PATH, causing ptxas to fail on newer
+# PTX versions emitted by pip-installed packages (e.g. Triton, cuEquivariance).
+# Export pip's ptxas directory via GITHUB_OUTPUT so the benchmark step can
+# prepend it to PATH without mutating PATH for unrelated job steps.
+nvcc_bin=$(python3 - <<'EOF'
+import os
+import re
+import sys
+
+if sys.path and sys.path[0] == "":
+  sys.path.pop(0)
+
+try:
+  import nvidia
+except ImportError:
+  pass
+else:
+  candidates = []
+  for root in getattr(nvidia, "__path__", ()):
+    if not os.path.isdir(root):
+      continue
+    for entry in os.listdir(root):
+      if m := re.fullmatch(r"cu(\d+)", entry):
+        priority = (1, int(m.group(1)))
+      elif entry == "cuda_nvcc":
+        priority = (0, 0)
+      else:
+        continue
+      path = os.path.join(root, entry, "bin")
+      ptxas = os.path.join(path, "ptxas")
+      if os.path.isfile(ptxas) and os.access(ptxas, os.X_OK):
+        candidates.append((priority, path))
+  if candidates:
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    print(candidates[0][1])
+EOF
+)
+if [[ -n "${nvcc_bin}" ]]; then
+  if ptxas_version=$("${nvcc_bin}/ptxas" --version | sed -n '/release/p'); then
+    echo "Using pip-installed ptxas from ${nvcc_bin}: ${ptxas_version}"
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+      echo "nvcc_bin=${nvcc_bin}" >> "${GITHUB_OUTPUT}"
+    fi
+  else
+    echo "Warning: Found pip-installed ptxas at ${nvcc_bin}, but failed to run --version; leaving PATH unchanged." >&2
+  fi
+fi
