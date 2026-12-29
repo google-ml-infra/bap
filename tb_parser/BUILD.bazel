@@ -50,7 +50,8 @@ py_test(
     name = "tb_parser_test",
     srcs = ["tb_parser_test.py"],
     deps = [
+        ":tb_parser",
         ":tb_parser_lib",
-        "@pypi//pytest"
+        "@pypi//pytest",
     ],
 )

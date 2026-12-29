@@ -45,6 +45,18 @@ STAT_FN_MAP = {
 }
 
 
+def _ordered_metric_specs(metric_specs: MetricSpecs) -> list[metric_pb2.MetricSpec]:
+  """Orders exact `name` specs ahead of `pattern` specs, preserving relative order."""
+  exact_specs = []
+  other_specs = []
+  for spec in metric_specs:
+    if spec.WhichOneof("identifier") == "name":
+      exact_specs.append(spec)
+    else:
+      other_specs.append(spec)
+  return exact_specs + other_specs
+
+
 class TensorBoardParser:
   """Parses TB logs based on metric specifications and creates a benchmark result artifact.
 
@@ -112,7 +124,7 @@ class TensorBoardParser:
       if any(metric_parser.matches_metric_spec(spec, tag) for spec in self.metric_specs)
     }
 
-    for tag in tags_to_extract:
+    for tag in sorted(tags_to_extract):
       try:
         # V1 / Legacy / tensorboardX
         # Stored in `simple_value` field, accessed via .Scalars()
@@ -140,19 +152,25 @@ class TensorBoardParser:
     )
     computed_stats = []
     all_resolved_tags = set(raw_data.keys())
+    seen_stats: set[tuple[str, int]] = set()
 
-    for metric in self.metric_specs:
+    for metric in _ordered_metric_specs(self.metric_specs):
       matched_tags = sorted(
         t for t in all_resolved_tags if metric_parser.matches_metric_spec(metric, t)
       )
 
+      metric_id = metric_parser.get_metric_identifier(metric)
       if not matched_tags:
-        failed_id = metric_parser.get_metric_identifier(metric)
-        logger.warning("Metric '%s' not found in logs. Skipping.", failed_id)
+        logger.warning("Metric '%s' not found in logs. Skipping.", metric_id)
         continue
 
       for tag_name in matched_tags:
         data_vector = raw_data[tag_name]
+        if len(data_vector) == 0:
+          logger.warning("Metric '%s' has no data points. Skipping.", tag_name)
+          continue
+
+        values = np.array(data_vector)
         for stat_spec in metric.stats:
           stat_enum = stat_spec.stat
           stat_name = metric_pb2.Stat.Name(stat_enum)
@@ -161,9 +179,18 @@ class TensorBoardParser:
             logger.warning("Unknown statistic %s. Skipping.", stat_name)
             continue
 
-          computed_value = round(
-            float(STAT_FN_MAP[stat_name](np.array(data_vector))), 4
-          )
+          stat_key = (tag_name, stat_enum)
+          if stat_key in seen_stats:
+            logger.warning(
+              "Duplicate statistic (%s, %s) matched by metric spec '%s'. Skipping.",
+              tag_name,
+              stat_name,
+              metric_id,
+            )
+            continue
+
+          seen_stats.add(stat_key)
+          computed_value = round(float(STAT_FN_MAP[stat_name](values)), 4)
           computed_stats.append(
             benchmark_result_pb2.ComputedStat(
               metric_name=tag_name,

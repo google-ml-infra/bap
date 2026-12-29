@@ -15,9 +15,11 @@
 """Script to extract statistics from TensorFlow event files and produce a BenchmarkResult JSON artifact."""
 
 import argparse
+from collections.abc import Mapping
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 from google.protobuf import json_format, timestamp_pb2
 from utils import logging_config
@@ -27,6 +29,8 @@ from bap_proto import benchmark_result_pb2
 from protovalidate import validate, ValidationError
 
 logger = logging.getLogger(__name__)
+
+_MAX_INT64 = (1 << 63) - 1
 
 
 def _format_validation_error(violation) -> str:
@@ -38,25 +42,67 @@ def _format_validation_error(violation) -> str:
   return f"  - Field: {field_path_str}\n    Error: {violation.proto.message}"
 
 
-def _load_dynamic_metadata(metadata_dir: str) -> dict[str, str]:
+def _coerce_metadata(data: Mapping[object, object]) -> dict[str, str]:
+  """Coerces metadata keys and values to strings for proto map<string, string>."""
+  return {str(k): str(v) for k, v in data.items()}
+
+
+def _parse_metadata_json(raw_json: str | None, source_name: str) -> dict[str, str]:
+  """Parses a JSON metadata object string and coerces keys/values to strings."""
+  if not raw_json or not raw_json.strip():
+    return {}
+
+  data = json.loads(raw_json)
+  if data is None:
+    return {}
+  if not isinstance(data, dict):
+    logger.warning("%s is not a JSON object: %s", source_name, raw_json)
+    return {}
+  return _coerce_metadata(data)
+
+
+def _parse_github_run_id(raw_run_id: str) -> int:
+  """Parses and validates --github_run_id as a positive 64-bit integer."""
+  if isinstance(raw_run_id, bool):
+    raise ValueError(
+      f"Invalid --github_run_id '{raw_run_id}': must be a positive integer."
+    )
+  try:
+    run_id = int(raw_run_id)
+  except (TypeError, ValueError) as e:
+    raise ValueError(
+      f"Invalid --github_run_id '{raw_run_id}': must be a positive integer."
+    ) from e
+
+  if run_id <= 0 or run_id > _MAX_INT64:
+    raise ValueError(
+      f"Invalid --github_run_id '{raw_run_id}': must be a positive 64-bit integer."
+    )
+  return run_id
+
+
+def _load_dynamic_metadata(metadata_dir: str | None) -> dict[str, str]:
   """Loads and merges all JSON metadata files from the specified directory."""
-  merged_metadata = {}
+  merged_metadata: dict[str, str] = {}
   if not metadata_dir or not os.path.isdir(metadata_dir):
     return merged_metadata
 
-  for filename in os.listdir(metadata_dir):
-    if filename.endswith(".json"):
-      file_path = os.path.join(metadata_dir, filename)
-      try:
-        with open(file_path, "r") as f:
-          data = json.load(f)
-          if isinstance(data, dict):
-            # Ensure all values are strings as per proto map<string, string>
-            merged_metadata.update({k: str(v) for k, v in data.items()})
-          else:
-            logger.warning("Skipping %s as it is not a JSON object.", filename)
-      except Exception as e:
-        logger.warning("Failed to parse metadata file %s: %s", filename, e)
+  for filename in sorted(os.listdir(metadata_dir)):
+    if not filename.endswith(".json"):
+      continue
+    file_path = os.path.join(metadata_dir, filename)
+    if not os.path.isfile(file_path):
+      continue
+    try:
+      with open(file_path, "r") as f:
+        data = json.load(f)
+        if isinstance(data, dict):
+          # Ensure keys and values are strings as per proto map<string, string>.
+          merged_metadata.update(_coerce_metadata(data))
+        else:
+          logger.warning("Skipping %s as it is not a JSON object.", filename)
+    except Exception as e:
+      logger.warning("Failed to parse metadata file %s: %s", filename, e)
 
   return merged_metadata
 
@@ -107,6 +153,12 @@ def main():
   args = parser.parse_args()
 
   try:
+    github_run_id = _parse_github_run_id(args.github_run_id)
+  except ValueError as e:
+    logger.error("%s", e)
+    sys.exit(1)
+
+  try:
     metric_specs = metric_parser.parse_metric_specs_from_json(args.metric_specs_json)
   except ValueError as e:
     logger.error("%s", e)
@@ -123,20 +175,12 @@ def main():
   # 2. Custom metadata (supplied via workflow input)
   # 3. Static metadata (declared in the benchmark registry)
   try:
-    final_metadata = json.loads(args.static_metadata_json or "{}") or {}
-    custom_metadata = json.loads(args.custom_metadata_json or "{}") or {}
-
-    if not isinstance(final_metadata, dict):
-      logger.warning(
-        "static_metadata_json is not a JSON object: %s", args.static_metadata_json
-      )
-      final_metadata = {}
-    if not isinstance(custom_metadata, dict):
-      logger.warning(
-        "custom_metadata_json is not a JSON object: %s", args.custom_metadata_json
-      )
-      custom_metadata = {}
-
+    final_metadata = _parse_metadata_json(
+      args.static_metadata_json, "static_metadata_json"
+    )
+    custom_metadata = _parse_metadata_json(
+      args.custom_metadata_json, "custom_metadata_json"
+    )
     final_metadata.update(custom_metadata)
   except json.JSONDecodeError as e:
     logger.error("Error parsing metadata JSON: %s", e)
@@ -156,7 +200,7 @@ def main():
     commit_sha=args.commit_sha,
     run_timestamp=ts,
     stats=computed_stats,
-    github_run_id=int(args.github_run_id),
+    github_run_id=github_run_id,
     workflow_type=args.workflow_type,
     run_status=args.run_status,
     runner_label=args.runner_label,
@@ -176,8 +220,10 @@ def main():
     sys.exit(1)
 
   # Create benchmark result artifact file
+  output_path = Path(args.output_file)
   try:
-    with open(args.output_file, "w") as f:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w") as f:
       f.write(json_format.MessageToJson(result))
     logger.info(
       "Successfully parsed TensorBoard logs and created %s.", args.output_file
