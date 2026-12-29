@@ -47,9 +47,9 @@ on:
         default: ""
       bap_ref:
         description: >
-          The branch, tag, or SHA of google-ml-infra/bap to use. Defaults to 'main'.
-          Note: For runs triggered from within the google-ml-infra/bap repo
-          (e.g., a PR), the commit SHA (github.sha) is used automatically to test changes.
+          Optional branch, tag, or SHA override for google-ml-infra/bap tooling.
+          When omitted, auto-resolves to the called reusable workflow's commit SHA
+          (or github.sha when called locally within google-ml-infra/bap), falling back to 'main'.
         required: false
         type: string
         default: ""
@@ -129,6 +129,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449 # ratchet:us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
+    outputs:
+      bap_ref: ${{ steps.resolve_refs.outputs.bap_ref }}
     steps:
       - name: Check out user repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # ratchet:actions/checkout@v7.0.0 # zizmor: ignore[unpinned-uses]
@@ -142,11 +144,36 @@ jobs:
         id: resolve_refs
         shell: bash
         env:
-          # If we are in the bap repo itself, use the current SHA.
-          # Otherwise, prefer bap_ref, then default to main.
-          BAP_REF: ${{ github.repository == 'google-ml-infra/bap' && github.sha || inputs.bap_ref || 'main' }}
+          INPUT_BAP_REF: ${{ inputs.bap_ref }}
+          JOB_CONTEXT: ${{ toJson(job) }}
+          IS_BAP_REPO: ${{ github.repository == 'google-ml-infra/bap' }}
+          SHA: ${{ github.sha }}
         run: |
+          echo "::group::Resolve BAP ref"
+          set -euo pipefail
+
+          # Precedence:
+          # 1. Explicit inputs.bap_ref override
+          # 2. job.workflow_sha (commit SHA of the called reusable workflow)
+          # 3. github.sha when inside google-ml-infra/bap, otherwise 'main'
+          WORKFLOW_SHA=""
+          if [[ -n "$JOB_CONTEXT" ]]; then
+            WORKFLOW_SHA="$(jq -r '.workflow_sha // empty' <<< "$JOB_CONTEXT")"
+          fi
+
+          if [[ -n "$INPUT_BAP_REF" ]]; then
+            BAP_REF="$INPUT_BAP_REF"
+          elif [[ -n "$WORKFLOW_SHA" ]]; then
+            BAP_REF="$WORKFLOW_SHA"
+          elif [[ "$IS_BAP_REPO" == "true" ]]; then
+            BAP_REF="$SHA"
+          else
+            BAP_REF="main"
+          fi
+
+          echo "Resolved bap_ref: $BAP_REF"
           echo "bap_ref=$BAP_REF" >> "$GITHUB_OUTPUT"
+          echo "::endgroup::"
 
       - name: Check out BAP repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # ratchet:actions/checkout@v7.0.0 # zizmor: ignore[unpinned-uses]
@@ -178,7 +205,7 @@ jobs:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449 # ratchet:us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
-      bap_ref: ${{ steps.resolve_refs.outputs.bap_ref }}
+      bap_ref: ${{ needs.validate_registry.outputs.bap_ref }}
       job_id: ${{ steps.gen_job_id.outputs.job_id }}
     steps:
       - name: Check out user repo
@@ -220,16 +247,10 @@ jobs:
           PR_BASE: ${{ github.base_ref }}
           REF_NAME: ${{ github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          # If we are in the bap repo itself, use the current SHA.
-          # Otherwise, prefer bap_ref, then default to main.
-          BAP_REF: ${{ github.repository == 'google-ml-infra/bap' && github.sha || inputs.bap_ref || 'main' }}
           SHA: ${{ github.sha }}
         run: |
           echo "::group::Resolve git refs"
           set -euo pipefail
-
-          # Resolve BAP ref
-          echo "bap_ref=$BAP_REF" >> "$GITHUB_OUTPUT"
 
           # Resolve experiment ref.
           if [[ -n "$INPUT_EXPERIMENT" ]]; then
@@ -264,7 +285,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # ratchet:actions/checkout@v7.0.0 # zizmor: ignore[unpinned-uses]
         with:
           repository: "google-ml-infra/bap"
-          ref: ${{ steps.resolve_refs.outputs.bap_ref }}
+          ref: ${{ needs.validate_registry.outputs.bap_ref }}
           path: ml_actions
           persist-credentials: false
 
@@ -385,7 +406,11 @@ jobs:
           # Inject custom environment variables if provided.
           if [[ -n "$CUSTOM_ENV_VARS" ]]; then
             echo "Injecting custom environment variables..."
-            set +x  # Disable command echoing to prevent leaking vars in logs
+            xtrace_was_on=false
+            if [[ $- == *x* ]]; then
+              xtrace_was_on=true
+              set +x  # Disable command echoing to prevent leaking vars in logs
+            fi
             while IFS= read -r line || [[ -n "$line" ]]; do
               # Remove leading and trailing whitespace
               line="${line#"${line%%[![:space:]]*}"}"
@@ -393,6 +418,12 @@ jobs:
 
               # Skip empty lines and comments
               [[ -z "$line" || "$line" == \#* ]] && continue
+
+              # Ensure entry contains '=' before extracting variable name
+              if [[ "$line" != *=* ]]; then
+                echo "Error: Invalid environment variable entry (missing '='): $line"
+                exit 1
+              fi
 
               # Extract variable name (part before the first '=')
               var_name="${line%%=*}"
@@ -411,7 +442,9 @@ jobs:
               fi
               printf "%s\n" "$line" >> "$GITHUB_ENV"
             done <<< "$CUSTOM_ENV_VARS"
-            set -x  # Re-enable command echoing
+            if [[ "$xtrace_was_on" == "true" ]]; then
+              set -x  # Restore command echoing if previously enabled
+            fi
           fi
 
           # Bootstrap Bazel to execute metric collection and regression analysis tooling
@@ -498,7 +531,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449 # ratchet:us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
-    if: always() && !cancelled()
+    if: ${{ always() && !cancelled() && needs.generate_matrix.result == 'success' && needs.generate_matrix.outputs.matrix != '[]' && needs.run_benchmarks.result != 'cancelled' }}
     steps:
       - name: Check out ML actions repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # ratchet:actions/checkout@v7.0.0 # zizmor: ignore[unpinned-uses]
@@ -530,6 +563,7 @@ jobs:
 
           RESULTS_DIR="$GITHUB_WORKSPACE/all_results"
           REPORT_FILE="$GITHUB_WORKSPACE/benchmark_report.md"
+          mkdir -p "$RESULTS_DIR"
 
           if [[ "$AB_MODE" == "true" ]]; then
             bazel run //ab_analyzer \
@@ -604,7 +638,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449 # ratchet:us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
-    if: ${{ always() }}
+    if: ${{ always() && !cancelled() && needs.generate_matrix.result == 'success' && needs.run_benchmarks.result != 'cancelled' && needs.analyze_results.result != 'cancelled' }}
 
     steps:
       - name: Check out ML actions repo
