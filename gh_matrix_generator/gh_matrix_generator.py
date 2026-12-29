@@ -16,6 +16,7 @@
 
 import argparse
 import json
+import re
 import shlex
 from gh_matrix_generator.gh_matrix_generator_lib import (
   MatrixGenerator,
@@ -24,8 +25,40 @@ from gh_matrix_generator.gh_matrix_generator_lib import (
 from utils import logging_config
 
 
-def main():
-  logging_config.setup_logging()
+def parse_ab_mode(value: str) -> bool:
+  """Parses a strict case-insensitive 'true'/'false' boolean CLI argument."""
+  normalized = value.lower()
+  if normalized == "true":
+    return True
+  if normalized == "false":
+    return False
+  raise argparse.ArgumentTypeError(
+    f"Invalid value for --ab_mode: '{value}'. Expected 'true' or 'false'."
+  )
+
+
+def parse_regex_filter(value: str) -> str:
+  """Validates that a non-empty CLI filter string compiles as a regex."""
+  if value:
+    try:
+      re.compile(value)
+    except re.error as e:
+      raise argparse.ArgumentTypeError(f"Invalid regex filter '{value}': {e}") from e
+  return value
+
+
+def parse_tag_arg(value: str) -> list[str]:
+  """Splits a shell-quoted tag filter argument into individual tags."""
+  try:
+    return shlex.split(value)
+  except ValueError as e:
+    raise argparse.ArgumentTypeError(
+      f"Invalid quoting in --tag_filter value '{value}': {e}"
+    ) from e
+
+
+def build_parser() -> argparse.ArgumentParser:
+  """Builds the CLI argument parser for the matrix generator."""
   parser = argparse.ArgumentParser(description="Generate GitHub Actions matrix.")
   parser.add_argument(
     "--registry_file",
@@ -40,12 +73,14 @@ def main():
   parser.add_argument(
     "--benchmark_filter",
     required=False,
+    type=parse_regex_filter,
     default="",
     help="Regex to filter by benchmark.name (e.g. 'resnet.*').",
   )
   parser.add_argument(
     "--environment_filter",
     required=False,
+    type=parse_regex_filter,
     default="",
     help="Regex to filter by environment_config.id (e.g. 'a100.*').",
   )
@@ -53,13 +88,14 @@ def main():
     "--tag_filter",
     required=False,
     nargs="*",
+    type=parse_tag_arg,
     default=[],
     help="List of tags to filter by. Benchmarks must match at least one tag.",
   )
   parser.add_argument(
     "--ab_mode",
     required=False,
-    type=lambda x: str(x).lower() == "true",  # Handles 'true'/'True' strings
+    type=parse_ab_mode,
     default=False,
     help="If true, generate A/B testing matrix (Baseline vs Experiment).",
   )
@@ -75,13 +111,16 @@ def main():
     default="",
     help="Git ref for the experiment (candidate).",
   )
+  return parser
 
+
+def main():
+  logging_config.setup_logging()
+  parser = build_parser()
   args = parser.parse_args()
 
-  # Normalize tag input to handle both CLI lists and GHA quoted strings
-  normalized_tags = []
-  for tag_arg in args.tag_filter:
-    normalized_tags.extend(shlex.split(tag_arg))
+  # Flatten parsed tag groups from CLI lists and GHA quoted strings
+  normalized_tags = [tag for tag_group in args.tag_filter for tag in tag_group]
 
   suite = load_and_validate_suite_from_pbtxt(args.registry_file)
   generator = MatrixGenerator()

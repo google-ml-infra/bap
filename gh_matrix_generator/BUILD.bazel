@@ -22,6 +22,7 @@ py_library(
     deps = [
         "//bap_proto:benchmark_registry_py_proto",
         "//bap_proto:benchmark_job_py_proto",
+        "//bap_proto/common:metric_py_proto",
         "//bap_proto/common:workflow_type_py_proto",
         "//bap_proto/common:workload_action_py_proto",
         "@pypi//protovalidate",
@@ -42,7 +43,9 @@ py_test(
     name = "gh_matrix_generator_test",
     srcs = ["gh_matrix_generator_test.py"],
     deps = [
+        ":gh_matrix_generator",
         ":gh_matrix_generator_lib",
-        "@pypi//pytest"
+        "//bap_proto/common:metric_py_proto",
+        "@pypi//pytest",
     ],
 )
