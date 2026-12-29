@@ -70,6 +70,9 @@ def main():
   except json.JSONDecodeError as e:
     raise ValueError(f"Provided matrix JSON is not valid: {e}") from e
 
+  if not isinstance(matrix_list, list):
+    raise ValueError("Provided matrix JSON must decode to a JSON list.")
+
   # Deserialize into BenchmarkJob protos
   matrix_map: dict[str, benchmark_job_pb2.BenchmarkJob] = {}
   try:
@@ -77,8 +80,13 @@ def main():
       job = benchmark_job_pb2.BenchmarkJob()
       json_format.ParseDict(job_dict, job, ignore_unknown_fields=True)
 
-      if job.ab_test_group == benchmark_job_pb2.AbTestGroup.BASELINE:
+      if job.ab_test_group in (
+        benchmark_job_pb2.AbTestGroup.BASELINE,
+        benchmark_job_pb2.AbTestGroup.COLOCATED,
+      ):
         matrix_map[job.config_id] = job
+      elif job.ab_test_group == benchmark_job_pb2.AbTestGroup.EXPERIMENT:
+        matrix_map.setdefault(job.config_id, job)
   except json_format.ParseError as e:
     raise ValueError(
       f"Error parsing benchmark job JSON into BenchmarkJob proto: {e}"
