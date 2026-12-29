@@ -27,6 +27,7 @@ py_library(
     deps = [
         "//bap_proto:benchmark_result_py_proto",
         "//bap_proto/common:metric_py_proto",
+        "//bap_proto/common:run_status_py_proto",
         "//utils:markdown_formatter",
         "//utils:metric_parser",
     ],
@@ -40,6 +41,7 @@ py_binary(
         ":static_threshold_analyzer_lib",
         "//bap_proto:benchmark_job_py_proto",
         "//bap_proto:benchmark_result_py_proto",
+        "//bap_proto/common:run_status_py_proto",
         "//utils:logging_config",
         "//utils:markdown_formatter",
     ],
@@ -52,6 +54,9 @@ py_test(
         ":static_threshold_analyzer",
         ":static_threshold_analyzer_lib",
         "//bap_proto:benchmark_job_py_proto",
+        "//bap_proto:benchmark_result_py_proto",
+        "//bap_proto/common:metric_py_proto",
+        "//bap_proto/common:run_status_py_proto",
         "@pypi//pytest",
     ],
 )
