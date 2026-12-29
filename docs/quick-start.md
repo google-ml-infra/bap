@@ -27,14 +27,14 @@ permissions:
 
 jobs:
   run_benchmarks:
-    uses: google-ml-infra/bap/.github/workflows/run_benchmarks.yml@main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@main
     with:
       registry_file: "perflab/benchmark_registry.pbtxt" # e.g. torch_tpu uses perflab/
       ab_mode: true
       post_pr_comment: true
 ```
 
-*Note: You can change the trigger or the `registry_file` path depending on your project structure.*
+*Note: You can change the trigger or the `registry_file` path depending on your project structure. `bap_ref` is automatically resolved from the reusable workflow ref in `uses:` (you only need to set `bap_ref` to override it).*
 
 ### 2. Create the Benchmark Registry
 
@@ -49,7 +49,7 @@ benchmarks {
 
   workload {
     # Reference the standard Python executor from BAP
-    action: "google-ml-infra/bap/./actions/workload_executors/python@main"
+    action: "./ml_actions/actions/workload_executors/python"
     action_inputs { key: "python_version" value: "3.11" }
     action_inputs { key: "script_path" value: "my_benchmark_script.py" }
     action_inputs { key: "runtime_flags" value: "--my_flag" }
@@ -58,6 +58,7 @@ benchmarks {
   environment_configs {
     id: "cpu_standard"
     runner_label: "linux-x86-n4-16"
+    container_image: "us-docker.pkg.dev/my-project/images/cpu-test:latest"
   }
 
   metrics {
