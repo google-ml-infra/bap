@@ -104,6 +104,7 @@ runs:
       run: |
         echo "::group::Run benchmark script"
         set -euo pipefail
+        set -f
 
         VENV_DIR="$GITHUB_WORKSPACE/.venv"
         if [ -d "$VENV_DIR" ]; then
@@ -114,18 +115,29 @@ runs:
           export PATH="$NVCC_BIN:$PATH"
         fi
 
-        export PYTHONPATH="$GITHUB_WORKSPACE/user_repo"
+        export PYTHONPATH="$GITHUB_WORKSPACE/user_repo${PYTHONPATH:+:$PYTHONPATH}"
+
+        ARG_ARRAY=()
+        if [[ -n "${ARGS//[[:space:]]/}" ]]; then
+          # Validate quoting first because process substitution masks exit codes under set -e.
+          python -c 'import shlex, sys; shlex.split(sys.argv[1])' "$ARGS"
+          while IFS= read -r -d '' arg; do
+            ARG_ARRAY+=("$arg")
+          done < <(
+            python -c 'import shlex, sys; sys.stdout.buffer.write(b"".join(a.encode("utf-8") + b"\0" for a in shlex.split(sys.argv[1])))' "$ARGS"
+          )
+        fi
 
         echo "----------------------------------------------------------------"
         echo "SCRIPT: $SCRIPT"
         echo "ARGS: $ARGS"
         echo "----------------------------------------------------------------"
 
-        python "$SCRIPT" $ARGS
+        python "$SCRIPT" ${ARG_ARRAY[@]+"${ARG_ARRAY[@]}"}
         echo "::endgroup::"
 
     - name: Teardown Python environment
-      if: ${{ inputs.teardown == 'true' }}
+      if: ${{ always() && !cancelled() && inputs.teardown == 'true' }}
       shell: bash
       run: |
         echo "::group::Teardown Python environment"

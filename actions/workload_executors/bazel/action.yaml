@@ -53,6 +53,95 @@ runs:
       run: |
         echo "::group::Run Bazel target"
         set -euo pipefail
+        set -f
+
+        parse_flags() {
+          local input="$1"
+          PARSED_FLAGS=()
+          if [[ -z "${input//[[:space:]]/}" ]]; then
+            return 0
+          fi
+
+          if command -v python3 >/dev/null 2>&1; then
+            # Validate quoting first because process substitution masks exit codes under set -e.
+            python3 -c 'import shlex, sys; shlex.split(sys.argv[1])' "$input"
+            local arg
+            while IFS= read -r -d '' arg; do
+              PARSED_FLAGS+=("$arg")
+            done < <(
+              python3 -c 'import shlex, sys; sys.stdout.buffer.write(b"".join(a.encode("utf-8") + b"\0" for a in shlex.split(sys.argv[1])))' "$input"
+            )
+            return 0
+          fi
+
+          # Pure-bash shlex-compatible fallback for custom containers without python3.
+          local len="${#input}"
+          local i=0
+          local ch=""
+          local token=""
+          local in_token=0
+          local quote=""
+          local bs="\\"
+
+          while (( i < len )); do
+            ch="${input:i:1}"
+            if [[ -n "$quote" ]]; then
+              if [[ "$ch" == "$quote" ]]; then
+                quote=""
+              elif [[ "$quote" == '"' && "$ch" == "$bs" ]]; then
+                if (( i + 1 >= len )); then
+                  echo "Error: Trailing backslash in flags: $input" >&2
+                  return 1
+                fi
+                local next="${input:i+1:1}"
+                if [[ "$next" == '"' || "$next" == "$bs" ]]; then
+                  token+="$next"
+                  i=$((i + 1))
+                else
+                  token+="$ch"
+                fi
+              else
+                token+="$ch"
+              fi
+            else
+              if [[ "$ch" == [[:space:]] ]]; then
+                if (( in_token )); then
+                  PARSED_FLAGS+=("$token")
+                  token=""
+                  in_token=0
+                fi
+              elif [[ "$ch" == "'" || "$ch" == '"' ]]; then
+                quote="$ch"
+                in_token=1
+              elif [[ "$ch" == "$bs" ]]; then
+                if (( i + 1 >= len )); then
+                  echo "Error: Trailing backslash in flags: $input" >&2
+                  return 1
+                fi
+                i=$((i + 1))
+                token+="${input:i:1}"
+                in_token=1
+              else
+                token+="$ch"
+                in_token=1
+              fi
+            fi
+            i=$((i + 1))
+          done
+
+          if [[ -n "$quote" ]]; then
+            echo "Error: Unterminated quote in flags: $input" >&2
+            return 1
+          fi
+          if (( in_token )); then
+            PARSED_FLAGS+=("$token")
+          fi
+        }
+
+        parse_flags "$BAZEL_RUN_FLAGS"
+        BAZEL_RUN_FLAGS_ARRAY=(${PARSED_FLAGS[@]+"${PARSED_FLAGS[@]}"})
+        parse_flags "$ARGS"
+        ARG_ARRAY=(${PARSED_FLAGS[@]+"${PARSED_FLAGS[@]}"})
 
         echo "----------------------------------------------------------------"
         echo "TARGET: $TARGET"
@@ -66,15 +155,15 @@ runs:
           --noshow_loading_progress \
           --ui_event_filters=-info \
           --action_env=JOB_COMPLETION_INDEX \
-          $BAZEL_RUN_FLAGS \
+          ${BAZEL_RUN_FLAGS_ARRAY[@]+"${BAZEL_RUN_FLAGS_ARRAY[@]}"} \
           "$TARGET" \
           -- \
-          $ARGS
+          ${ARG_ARRAY[@]+"${ARG_ARRAY[@]}"}
 
         echo "::endgroup::"
 
     - name: Teardown Bazel environment
-      if: ${{ inputs.teardown == 'true' }}
+      if: ${{ always() && !cancelled() && inputs.teardown == 'true' }}
       shell: bash
       working-directory: user_repo
       run: |
