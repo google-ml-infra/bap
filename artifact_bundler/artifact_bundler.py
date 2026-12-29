@@ -22,18 +22,18 @@ Expected input structure (in raw_dir):
   shard-matrix-{job_id}/
     └── matrix.json
   shard-ab-report-{job_id}/
-    └── ab_report.md
-  shard-benchmark-result-{config}-{group}-{job_id}/
+    └── benchmark_report.md
+  shard-benchmark-result-{config}[-{group}]-{job_id}/
     └── benchmark_result.json
-  shard-workload-artifacts-{config}-{group}-{job_id}/
+  shard-workload-artifacts-{config}[-{group}]-{job_id}/
     └── [arbitrary workload artifacts]
 
 Final output structure (in final_dir):
   matrix.json
-  ab_report.md (optional)
+  benchmark_report.md (optional)
   <benchmark_name>/
     <environment_config_id>/
-      <group>/                (default: 'single_run')
+      <group>/                (e.g., 'BASELINE', 'EXPERIMENT', or 'single_run')
         benchmark_result.json
         workload_artifacts/
 """
