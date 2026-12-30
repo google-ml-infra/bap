@@ -88,7 +88,7 @@ runs:
         action_inputs: ${{ fromJson(inputs.matrix).workload.action_inputs && toJson(fromJson(inputs.matrix).workload.action_inputs) || '{}' }}
 
     - name: Upload workload artifacts
-      if: ${{ always() }}
+      if: ${{ always() && !cancelled() && env.WORKLOAD_ARTIFACTS_DIR != '' }}
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # ratchet:actions/upload-artifact@v7.0.1 # zizmor: ignore[unpinned-uses]
       with:
         # Format: shard-workload-artifacts-{CONFIG}[-{SUFFIX}]-{JOB_ID}.json
@@ -99,7 +99,7 @@ runs:
 
     - name: Parse TB event files
       id: parse_tb_logs
-      if: ${{ always() && !cancelled() }}
+      if: ${{ always() && !cancelled() && steps.commit_info.outcome == 'success' && steps.commit_info.outputs.sha != '' }}
       working-directory: ml_actions
       shell: bash
       env:
@@ -114,7 +114,7 @@ runs:
         RUNNER_LABEL: ${{ fromJson(inputs.matrix).environment_config.runner_label }}
         RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         COMMIT_SHA: ${{ steps.commit_info.outputs.sha }}
-        BRANCH: ${{ steps.commit_info.outputs.ref }}
+        BRANCH: ${{ steps.commit_info.outputs.ref || github.ref_name || 'unknown' }}
         BENCHMARK_RESULTS_DIR: "${{ inputs.results_dir }}"
         WORKLOAD_METADATA_DIR: "${{ env.WORKLOAD_METADATA_DIR }}"
       run: |
@@ -135,7 +135,7 @@ runs:
           --ui_event_filters=-info \
           -- \
           --metric_specs_json="$METRIC_SPECS_JSON" \
-          --tblog_dir="$TENSORBOARD_OUTPUT_DIR" \
+          --tblog_dir="${TENSORBOARD_OUTPUT_DIR:-}" \
           --output_file="$BENCHMARK_RESULT_FILE" \
           --config_id="$BENCHMARK_CONFIG_ID" \
           --benchmark_name="$BENCHMARK_NAME" \
@@ -149,13 +149,13 @@ runs:
           --run_url="$RUN_URL" \
           --static_metadata_json="$STATIC_METADATA_JSON" \
           --custom_metadata_json="$CUSTOM_METADATA_JSON" \
-          --workload_metadata_dir="$WORKLOAD_METADATA_DIR"
+          --workload_metadata_dir="${WORKLOAD_METADATA_DIR:-}"
 
         echo "benchmark_result_file=$BENCHMARK_RESULT_FILE" >> "$GITHUB_OUTPUT"
         echo "::endgroup::"
 
     - name: Upload benchmark result
-      if: ${{ always() && !cancelled() }}
+      if: ${{ always() && !cancelled() && steps.parse_tb_logs.outputs.benchmark_result_file != '' }}
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # ratchet:actions/upload-artifact@v7.0.1 # zizmor: ignore[unpinned-uses]
       with:
         # Format: shard-benchmark-result-{CONFIG}[-{SUFFIX}]-{JOB_ID}
@@ -170,6 +170,10 @@ runs:
         echo "::group::Cleanup benchmark workspace"
         set -euo pipefail
         # Wipe output directories to ensure a clean state for subsequent runs.
-        rm -rf "$TENSORBOARD_OUTPUT_DIR" "$WORKLOAD_ARTIFACTS_DIR" "$WORKLOAD_METADATA_DIR"
-        mkdir -p "$TENSORBOARD_OUTPUT_DIR" "$WORKLOAD_ARTIFACTS_DIR" "$WORKLOAD_METADATA_DIR"
+        for dir in "${TENSORBOARD_OUTPUT_DIR:-}" "${WORKLOAD_ARTIFACTS_DIR:-}" "${WORKLOAD_METADATA_DIR:-}"; do
+          if [[ -n "$dir" ]]; then
+            rm -rf "$dir"
+            mkdir -p "$dir"
+          fi
+        done
         echo "::endgroup::"
