@@ -14,12 +14,16 @@
 
 """Tests for the GitHub Actions matrix generator."""
 
+import argparse
+import json
 import sys
 from unittest import mock
 import pytest
 from google.protobuf import text_format
+from gh_matrix_generator import gh_matrix_generator
 from gh_matrix_generator import gh_matrix_generator_lib
 from bap_proto import benchmark_registry_pb2
+from bap_proto.common import metric_pb2
 
 # --- Test Data ---
 
@@ -524,6 +528,501 @@ def test_generate_matrix_environment_specific_metrics():
   assert len(gpu_job["metrics"]) == 2
   gpu_metric_names = {m["name"] for m in gpu_job["metrics"]}
   assert gpu_metric_names == {"top_level_metric", "gpu_device_time"}
+
+
+def test_generate_matrix_merged_metrics_name_vs_pattern_no_collision():
+  """Tests that metrics with identical string values for name and pattern do not collide."""
+  pbtxt = """
+    benchmarks {
+      name: "metric_key_bench"
+      description: "Metric name vs pattern key collision check."
+      owner: "perf-team"
+      workload {
+        action: "./ml_actions/actions/workload_executors/python"
+      }
+      metrics {
+        name: "wall_time"
+        unit: "ms"
+        stats { stat: MEDIAN }
+      }
+      metrics {
+        pattern: "step_.*"
+        unit: "ms"
+        stats { stat: MEAN }
+      }
+      environment_configs {
+        id: "cpu_env"
+        runner_label: "linux-x86-n4-16"
+        container_image: "gcr.io/testing/cpu-container:latest"
+        metrics {
+          pattern: "wall_time"
+          unit: "s"
+          stats { stat: P90 }
+        }
+        metrics {
+          pattern: "step_.*"
+          unit: "s"
+          stats { stat: P99 }
+        }
+      }
+    }
+  """
+  suite = text_format.Parse(pbtxt, benchmark_registry_pb2.BenchmarkSuite())
+  generator = gh_matrix_generator_lib.MatrixGenerator()
+  matrix = generator.generate(suite, github_event="push")
+
+  assert len(matrix) == 1
+  metrics = matrix[0]["metrics"]
+  assert len(metrics) == 3
+  assert {"name": "wall_time", "unit": "ms", "stats": [{"stat": "MEDIAN"}]} in metrics
+  assert {
+    "pattern": "wall_time",
+    "unit": "s",
+    "stats": [{"stat": "P90"}],
+  } in metrics
+  assert {"pattern": "step_.*", "unit": "s", "stats": [{"stat": "P99"}]} in metrics
+
+
+# --- Tests for Duplicate ID & MetricSpec Semantic Validation ---
+
+
+@pytest.mark.parametrize(
+  "case_name, pbtxt, expected_msg",
+  [
+    (
+      "duplicate_benchmark_name",
+      """
+      benchmarks {
+        name: "dup_bench"
+        description: "First"
+        owner: "team-a"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "env_a"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+        }
+      }
+      benchmarks {
+        name: "dup_bench"
+        description: "Second"
+        owner: "team-b"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "env_b"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+        }
+      }
+      """,
+      "Duplicate benchmark name 'dup_bench'",
+    ),
+    (
+      "duplicate_env_config_id_within_benchmark",
+      """
+      benchmarks {
+        name: "single_bench"
+        description: "Bench"
+        owner: "team-a"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "dup_env"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+        }
+        environment_configs {
+          id: "dup_env"
+          runner_label: "linux-x86-n4-32"
+          container_image: "gcr.io/testing/cpu:latest"
+        }
+      }
+      """,
+      "Duplicate environment config ID 'dup_env' in benchmark 'single_bench'",
+    ),
+    (
+      "cross_benchmark_config_id_collision",
+      """
+      benchmarks {
+        name: "foo_bar"
+        description: "First"
+        owner: "team-a"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "baz"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+        }
+      }
+      benchmarks {
+        name: "foo"
+        description: "Second"
+        owner: "team-b"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "bar_baz"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+        }
+      }
+      """,
+      "Duplicate config_id 'foo_bar_baz'",
+    ),
+  ],
+)
+def test_duplicate_ids_fail_validation_and_generation(
+  case_name, pbtxt, expected_msg, tmp_path
+):
+  """Tests duplicate benchmark names, env IDs, and config_ids fail cleanly."""
+  del case_name
+  registry_path = tmp_path / "dup.pbtxt"
+  registry_path.write_text(pbtxt)
+
+  with pytest.raises(ValueError, match=expected_msg):
+    gh_matrix_generator_lib.load_and_validate_suite_from_pbtxt(str(registry_path))
+
+  suite = text_format.Parse(pbtxt, benchmark_registry_pb2.BenchmarkSuite())
+  generator = gh_matrix_generator_lib.MatrixGenerator()
+  with pytest.raises(ValueError, match=expected_msg):
+    generator.generate(suite, github_event="push")
+
+
+def test_duplicate_ids_fail_even_when_filtered_out():
+  """Tests that semantic validation runs on the entire suite regardless of filters."""
+  pbtxt = """
+    benchmarks {
+      name: "valid_bench"
+      description: "Valid"
+      owner: "team-a"
+      tags: ["selected"]
+      workload { action: "./ml_actions/actions/workload_executors/python" }
+      environment_configs {
+        id: "cpu"
+        runner_label: "linux-x86-n4-16"
+        container_image: "gcr.io/testing/cpu:latest"
+      }
+    }
+    benchmarks {
+      name: "broken_bench"
+      description: "Duplicate env"
+      owner: "team-a"
+      workload { action: "./ml_actions/actions/workload_executors/python" }
+      environment_configs {
+        id: "dup"
+        runner_label: "linux-x86-n4-16"
+        container_image: "gcr.io/testing/cpu:latest"
+      }
+      environment_configs {
+        id: "dup"
+        runner_label: "linux-x86-n4-32"
+        container_image: "gcr.io/testing/cpu:latest"
+      }
+    }
+  """
+  suite = text_format.Parse(pbtxt, benchmark_registry_pb2.BenchmarkSuite())
+  generator = gh_matrix_generator_lib.MatrixGenerator()
+  with pytest.raises(ValueError, match="Duplicate environment config ID 'dup'"):
+    generator.generate(suite, github_event="push", tag_filter=["selected"])
+
+
+@pytest.mark.parametrize(
+  "pbtxt, expected_msg",
+  [
+    (
+      """
+      benchmarks {
+        name: "unset_bench_metric"
+        description: "Missing identifier at benchmark level"
+        owner: "team-a"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "cpu"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+        }
+        metrics {
+          unit: "ms"
+          stats { stat: MEAN }
+        }
+      }
+      """,
+      "identifier must set either 'name' or 'pattern'",
+    ),
+    (
+      """
+      benchmarks {
+        name: "unset_env_metric"
+        description: "Missing identifier at env level"
+        owner: "team-a"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "cpu"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+          metrics {
+            unit: "ms"
+            stats { stat: MEAN }
+          }
+        }
+      }
+      """,
+      "identifier must set either 'name' or 'pattern'",
+    ),
+    (
+      """
+      benchmarks {
+        name: "bad_bench_pattern"
+        description: "Invalid regex at benchmark level"
+        owner: "team-a"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "cpu"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+        }
+        metrics {
+          pattern: "[unclosed"
+          unit: "ms"
+          stats { stat: MEAN }
+        }
+      }
+      """,
+      "Invalid regex pattern '\\[unclosed'",
+    ),
+    (
+      """
+      benchmarks {
+        name: "bad_env_pattern"
+        description: "Invalid regex at env level"
+        owner: "team-a"
+        workload { action: "./ml_actions/actions/workload_executors/python" }
+        environment_configs {
+          id: "cpu"
+          runner_label: "linux-x86-n4-16"
+          container_image: "gcr.io/testing/cpu:latest"
+          metrics {
+            pattern: "(unclosed"
+            unit: "ms"
+            stats { stat: MEAN }
+          }
+        }
+      }
+      """,
+      "Invalid regex pattern '\\(unclosed'",
+    ),
+  ],
+)
+def test_invalid_metric_specs_rejected(pbtxt, expected_msg, tmp_path):
+  """Tests unset MetricSpec identifier and invalid regex patterns fail validation."""
+  registry_path = tmp_path / "invalid_metric.pbtxt"
+  registry_path.write_text(pbtxt)
+
+  with pytest.raises(ValueError, match=expected_msg):
+    gh_matrix_generator_lib.load_and_validate_suite_from_pbtxt(str(registry_path))
+
+  suite = text_format.Parse(pbtxt, benchmark_registry_pb2.BenchmarkSuite())
+  generator = gh_matrix_generator_lib.MatrixGenerator()
+  with pytest.raises(ValueError, match=expected_msg):
+    generator.generate(suite, github_event="push")
+
+
+@pytest.mark.parametrize("field_name", ["name", "pattern"])
+def test_empty_metric_spec_identifier_rejected_in_generate(field_name):
+  """Tests explicit empty MetricSpec name/pattern is rejected in generate()."""
+  suite = benchmark_registry_pb2.BenchmarkSuite(
+    benchmarks=[
+      benchmark_registry_pb2.BenchmarkConfig(
+        name="bench",
+        description="desc",
+        owner="owner",
+        workload={"action": "./ml_actions/actions/workload_executors/python"},
+        environment_configs=[
+          {
+            "id": "cpu",
+            "runner_label": "linux-x86-n4-16",
+            "container_image": "gcr.io/testing/cpu:latest",
+          }
+        ],
+        metrics=[
+          metric_pb2.MetricSpec(
+            **{field_name: ""},
+            unit="ms",
+            stats=[metric_pb2.StatSpec(stat=metric_pb2.Stat.MEAN)],
+          )
+        ],
+      )
+    ]
+  )
+  generator = gh_matrix_generator_lib.MatrixGenerator()
+  with pytest.raises(ValueError, match=f"'{field_name}' must not be empty"):
+    generator.generate(suite, github_event="push")
+
+
+# --- Tests for Filter & CLI Validation ---
+
+
+def test_generate_matrix_invalid_benchmark_filter_raises_value_error():
+  """Tests that an invalid benchmark_filter regex raises a clear ValueError."""
+  suite = text_format.Parse(VALID_SUITE_PBTXT, benchmark_registry_pb2.BenchmarkSuite())
+  generator = gh_matrix_generator_lib.MatrixGenerator()
+  with pytest.raises(ValueError, match="Invalid regex for benchmark_filter"):
+    generator.generate(
+      suite, github_event="workflow_dispatch", benchmark_filter="[unclosed"
+    )
+
+
+def test_generate_matrix_invalid_environment_filter_raises_value_error():
+  """Tests that an invalid environment_filter regex raises a clear ValueError."""
+  suite = text_format.Parse(VALID_SUITE_PBTXT, benchmark_registry_pb2.BenchmarkSuite())
+  generator = gh_matrix_generator_lib.MatrixGenerator()
+  with pytest.raises(ValueError, match="Invalid regex for environment_filter"):
+    generator.generate(
+      suite, github_event="workflow_dispatch", environment_filter="(unclosed"
+    )
+
+
+@pytest.mark.parametrize(
+  "raw_value, expected",
+  [
+    ("true", True),
+    ("True", True),
+    ("TRUE", True),
+    ("false", False),
+    ("False", False),
+    ("FALSE", False),
+  ],
+)
+def test_cli_parse_ab_mode_valid(raw_value, expected):
+  """Tests valid case-insensitive boolean strings for --ab_mode."""
+  assert gh_matrix_generator.parse_ab_mode(raw_value) is expected
+
+
+@pytest.mark.parametrize("bad_value", ["yes", "no", "1", "0", "", "true "])
+def test_cli_parse_ab_mode_invalid(bad_value):
+  """Tests that non-boolean strings for --ab_mode raise ArgumentTypeError."""
+  with pytest.raises(argparse.ArgumentTypeError, match="Expected 'true' or 'false'"):
+    gh_matrix_generator.parse_ab_mode(bad_value)
+
+
+def test_cli_invalid_ab_mode_exits_nonzero(capsys):
+  """Tests CLI parser rejects invalid --ab_mode instead of silently treating as False."""
+  parser = gh_matrix_generator.build_parser()
+  with pytest.raises(SystemExit) as excinfo:
+    parser.parse_args([
+      "--registry_file",
+      "reg.pbtxt",
+      "--github_event",
+      "push",
+      "--ab_mode",
+      "yes",
+    ])
+  assert excinfo.value.code == 2
+  captured = capsys.readouterr()
+  assert "Expected 'true' or 'false'" in captured.err
+
+
+@pytest.mark.parametrize(
+  "flag_name, bad_regex",
+  [
+    ("--benchmark_filter", "[unclosed"),
+    ("--environment_filter", "(unclosed"),
+  ],
+)
+def test_cli_invalid_filter_regex_exits_nonzero(flag_name, bad_regex, capsys):
+  """Tests CLI parser rejects invalid filter regexes with ArgumentTypeError."""
+  parser = gh_matrix_generator.build_parser()
+  with pytest.raises(SystemExit) as excinfo:
+    parser.parse_args([
+      "--registry_file",
+      "reg.pbtxt",
+      "--github_event",
+      "push",
+      flag_name,
+      bad_regex,
+    ])
+  assert excinfo.value.code == 2
+  captured = capsys.readouterr()
+  assert "Invalid regex filter" in captured.err
+
+
+@pytest.mark.parametrize("bad_tags", ['"unclosed', "gpu 'unclosed", "trailing\\"])
+def test_cli_invalid_tag_filter_quoting_exits_nonzero(bad_tags, capsys):
+  """Tests CLI parser rejects malformed quoting in --tag_filter."""
+  parser = gh_matrix_generator.build_parser()
+  with pytest.raises(SystemExit) as excinfo:
+    parser.parse_args([
+      "--registry_file",
+      "reg.pbtxt",
+      "--github_event",
+      "push",
+      "--tag_filter",
+      bad_tags,
+    ])
+  assert excinfo.value.code == 2
+  captured = capsys.readouterr()
+  assert "Invalid quoting in --tag_filter" in captured.err
+
+
+def test_cli_main_end_to_end(tmp_path, capsys):
+  """Tests gh_matrix_generator.main() end-to-end with CLI flags."""
+  registry_path = tmp_path / "suite.pbtxt"
+  registry_path.write_text(VALID_SUITE_PBTXT)
+
+  with mock.patch.object(
+    sys,
+    "argv",
+    [
+      "prog",
+      "--registry_file",
+      str(registry_path),
+      "--github_event",
+      "pull_request",
+      "--benchmark_filter",
+      "cpu_.*",
+      "--environment_filter",
+      "basic_.*",
+      "--tag_filter",
+      "postsubmit cpu",
+      "--ab_mode",
+      "True",
+      "--baseline_ref",
+      "main",
+      "--experiment_ref",
+      "feat-branch",
+    ],
+  ):
+    gh_matrix_generator.main()
+
+  captured = capsys.readouterr()
+  matrix = json.loads(captured.out)
+  assert len(matrix) == 2
+  assert {entry["ab_test_group"] for entry in matrix} == {"BASELINE", "EXPERIMENT"}
+  assert {entry["config_id"] for entry in matrix} == {"cpu_benchmark_basic_cpu"}
+
+
+@pytest.mark.parametrize(
+  "tag_args, expected_tags",
+  [
+    ([], []),
+    (["--tag_filter"], []),
+    (["--tag_filter", ""], []),
+    (["--tag_filter", "gpu cpu"], ["gpu", "cpu"]),
+    (["--tag_filter", "gpu", "cpu"], ["gpu", "cpu"]),
+    (["--tag_filter", '"my tag" cpu'], ["my tag", "cpu"]),
+  ],
+)
+def test_cli_tag_filter_parsing_and_defaults(tag_args, expected_tags):
+  """Tests valid --tag_filter formats and default --ab_mode behavior."""
+  parser = gh_matrix_generator.build_parser()
+  args = parser.parse_args([
+    "--registry_file",
+    "reg.pbtxt",
+    "--github_event",
+    "push",
+    *tag_args,
+  ])
+  normalized = [tag for group in args.tag_filter for tag in group]
+  assert normalized == expected_tags
+  assert args.ab_mode is False
 
 
 if __name__ == "__main__":
