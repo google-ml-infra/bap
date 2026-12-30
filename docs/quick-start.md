@@ -34,7 +34,7 @@ jobs:
       post_pr_comment: true
 ```
 
-*Note: You can change the trigger or the `registry_file` path depending on your project structure. `bap_ref` is automatically resolved from the reusable workflow ref in `uses:` (you only need to set `bap_ref` to override it).*
+*Note: You can change the trigger or the `registry_file` path depending on your project structure.*
 
 ### 2. Create the Benchmark Registry
 

@@ -56,8 +56,6 @@ jobs:
       publish_metrics: true
 ```
 
-*Note: `bap_ref` is automatically resolved from the `@<commit | branch | tag>` ref in `uses:`. Only set `bap_ref` in `with:` if you need to override it.*
-
 ### Required permissions
 
 `contents: read` and `pull-requests: write` permissions are required in the caller workflow.
@@ -72,7 +70,7 @@ The reusable workflow supports the following inputs:
 | `benchmark_filter` | No | `""` | Regex to filter by benchmark name (e.g. `resnet.*`). |
 | `environment_filter` | No | `""` | Regex to filter by environment configuration ID (e.g. `a100.*`). |
 | `tag_filter` | No | `""` | Space-separated list of tags. Benchmarks and/or environment configs must match at least one (e.g. `gpu`). |
-| `bap_ref` | No | Auto-resolved | Optional override for the branch, tag, or SHA of `google-ml-infra/bap` to use. By default, BAP automatically resolves the commit SHA matching the reusable workflow ref in your caller's `uses:` line (falling back to `github.sha` inside `google-ml-infra/bap`, or `main` if unavailable). |
+| `bap_ref` | No | Auto-resolved | Optional override for the `google-ml-infra/bap` ref (auto-resolved from `uses:` by default). |
 | `job_id` | No | Random | A unique identifier for the top-level job (e.g. `e2e-test`). Used to namespace artifacts. If empty, a random ID is generated. |
 | `ab_mode` | No | `false` | If `true`, runs A/B comparison (baseline vs experiment) and generates an A/B report. |
 | `experiment_ref` | No | Current SHA / PR head | The git ref (SHA, branch, tag) of the user repository to benchmark, or the candidate ref in A/B mode. Defaults to current commit/branch. Useful when invoking against a specific commit. |
