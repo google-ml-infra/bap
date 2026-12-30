@@ -22,6 +22,7 @@ from google.protobuf import json_format
 from bap_proto import benchmark_job_pb2
 from bap_proto import benchmark_result_pb2
 from bap_proto.common import metric_pb2
+from bap_proto.common import run_status_pb2
 from utils import markdown_formatter
 from utils import metric_parser
 
@@ -59,8 +60,9 @@ def load_results(results_dir: Path) -> ResultMapping:
           the expected protobuf format.
   """
   results = {}
+  prefix = "shard-benchmark-result-"
 
-  for path in results_dir.rglob("benchmark_result.json"):
+  for path in sorted(results_dir.rglob("benchmark_result.json")):
     dir_name = path.parent.name
     base_idx = dir_name.rfind("-BASELINE-")
     exp_idx = dir_name.rfind("-EXPERIMENT-")
@@ -75,8 +77,12 @@ def load_results(results_dir: Path) -> ResultMapping:
       mode = benchmark_job_pb2.AbTestGroup.EXPERIMENT
       head = dir_name[:exp_idx]
 
-    prefix = "shard-benchmark-result-"
-    config_id = head[len(prefix) :]
+    if not head.startswith(prefix):
+      continue
+
+    config_id = head.removeprefix(prefix)
+    if not config_id:
+      continue
 
     if config_id not in results:
       results[config_id] = {}
@@ -145,6 +151,11 @@ def _get_comparison_config(
   return threshold, direction
 
 
+def _compute_relative_delta(base_val: float, exp_val: float) -> float:
+  """Computes signed relative delta using |base_val| so negative baselines preserve sign."""
+  return (exp_val - base_val) / abs(base_val)
+
+
 def _is_ab_regression(
   base_val: float | None,
   exp_val: float | None,
@@ -167,7 +178,7 @@ def _is_ab_regression(
   if base_val is None or base_val == 0:
     return False
 
-  delta = (exp_val - base_val) / base_val
+  delta = _compute_relative_delta(base_val, exp_val)
   return (
     delta > threshold
     if direction == metric_pb2.ImprovementDirection.LESS
@@ -233,7 +244,7 @@ def _format_ab_metric_row(
       ),
     ]
 
-  delta = (exp_val - base_val) / base_val
+  delta = _compute_relative_delta(base_val, exp_val)
   return [
     name,
     markdown_formatter.format_float(base_val, unit=unit),
@@ -242,6 +253,93 @@ def _format_ab_metric_row(
     th_str,
     markdown_formatter.format_status(is_reg),
   ]
+
+
+def _generate_config_section(
+  config_id: str,
+  result: AbGroupResultMap,
+  matrix_map: Mapping[str, benchmark_job_pb2.BenchmarkJob],
+  repo_url: str,
+) -> tuple[str, bool]:
+  """Generates a Markdown report section and success status for one config_id."""
+  base_res = result.get(benchmark_job_pb2.AbTestGroup.BASELINE)
+  exp_res = result.get(benchmark_job_pb2.AbTestGroup.EXPERIMENT)
+
+  if base_res is None and exp_res is None:
+    return (
+      f"### {config_id}: FAILED (Results Missing)\n"
+      "Both baseline and experiment benchmark jobs failed to produce results.",
+      False,
+    )
+  if exp_res is None:
+    return (
+      f"### {config_id}: FAILED (Experiment Missing)\nThe experiment"
+      " benchmark job failed to produce results.",
+      False,
+    )
+  if exp_res.run_status == run_status_pb2.RunStatus.FAILURE:
+    return (
+      f"### {config_id}: FAILED (Experiment Run Failed)\nThe experiment"
+      " benchmark workload failed during execution.",
+      False,
+    )
+  if base_res is None:
+    return (
+      f"### {config_id}: Incomplete (Baseline Missing)\nValid comparison"
+      " could not be made because the Baseline job failed.",
+      True,
+    )
+  if base_res.run_status == run_status_pb2.RunStatus.FAILURE:
+    return (
+      f"### {config_id}: Incomplete (Baseline Run Failed)\nValid comparison"
+      " could not be made because the Baseline workload failed.",
+      True,
+    )
+
+  b_stats = {(s.metric_name, s.stat): (s.value.value, s.unit) for s in base_res.stats}
+  e_stats = {(s.metric_name, s.stat): (s.value.value, s.unit) for s in exp_res.stats}
+
+  section_success = True
+  rows = []
+  for metric_name, stat in sorted(set(b_stats.keys()) | set(e_stats.keys())):
+    base_info = b_stats.get((metric_name, stat))
+    exp_info = e_stats.get((metric_name, stat))
+    base_val = base_info[0] if base_info else None
+    exp_val = exp_info[0] if exp_info else None
+    unit = (
+      (exp_info[1] if exp_info else None) or (base_info[1] if base_info else "") or ""
+    )
+
+    thresh, direction = _get_comparison_config(matrix_map, config_id, metric_name, stat)
+
+    is_reg = _is_ab_regression(base_val, exp_val, thresh, direction)
+    if is_reg:
+      section_success = False
+
+    rows.append(
+      _format_ab_metric_row(
+        metric_name, stat, base_val, exp_val, thresh, direction, is_reg, unit=unit
+      )
+    )
+
+  headers = [
+    "Metric",
+    (
+      "Baseline <br>"
+      f" ({markdown_formatter.format_commit_link(base_res.commit_sha, repo_url)})"
+    ),
+    (
+      "Experiment <br>"
+      f" ({markdown_formatter.format_commit_link(exp_res.commit_sha, repo_url)})"
+    ),
+    "Delta",
+    "Threshold",
+    "Status",
+  ]
+  return (
+    markdown_formatter.format_table(rows, headers=headers, title=config_id),
+    section_success,
+  )
 
 
 def generate_report(
@@ -265,9 +363,9 @@ def generate_report(
       - success (bool): True if no regressions or failures were detected, False otherwise.
 
   Raises:
-      ValueError: If the results mapping is empty.
+      ValueError: If both results and matrix_map are empty.
   """
-  if not results:
+  if not results and not matrix_map:
     raise ValueError("No A/B benchmark results found.")
 
   sections = [
@@ -275,70 +373,14 @@ def generate_report(
   ]
   global_success = True
 
-  for config_id, result in results.items():
-    base_res, exp_res = (
-      result.get(benchmark_job_pb2.AbTestGroup.BASELINE),
-      result.get(benchmark_job_pb2.AbTestGroup.EXPERIMENT),
+  config_ids = dict.fromkeys([*matrix_map.keys(), *results.keys()])
+  for config_id in config_ids:
+    section, section_success = _generate_config_section(
+      config_id, results.get(config_id, {}), matrix_map, repo_url
     )
-
-    if not exp_res:
-      sections.append(
-        f"### {config_id}: FAILED (Experiment Missing)\nThe experiment"
-        " benchmark job failed to produce results."
-      )
+    sections.append(section)
+    if not section_success:
       global_success = False
-      continue
-    if not base_res:
-      sections.append(
-        f"### {config_id}: Incomplete (Baseline Missing)\nValid comparison"
-        " could not be made because the Baseline job failed."
-      )
-      continue
-
-    b_stats = {(s.metric_name, s.stat): (s.value.value, s.unit) for s in base_res.stats}
-    e_stats = {(s.metric_name, s.stat): (s.value.value, s.unit) for s in exp_res.stats}
-
-    rows = []
-    for metric_name, stat in sorted(set(b_stats.keys()) | set(e_stats.keys())):
-      base_info = b_stats.get((metric_name, stat))
-      exp_info = e_stats.get((metric_name, stat))
-      base_val = base_info[0] if base_info else None
-      exp_val = exp_info[0] if exp_info else None
-      unit = (
-        (exp_info[1] if exp_info else None) or (base_info[1] if base_info else "") or ""
-      )
-
-      thresh, direction = _get_comparison_config(
-        matrix_map, config_id, metric_name, stat
-      )
-
-      is_reg = _is_ab_regression(base_val, exp_val, thresh, direction)
-      if is_reg:
-        global_success = False
-
-      rows.append(
-        _format_ab_metric_row(
-          metric_name, stat, base_val, exp_val, thresh, direction, is_reg, unit=unit
-        )
-      )
-
-    headers = [
-      "Metric",
-      (
-        "Baseline <br>"
-        f" ({markdown_formatter.format_commit_link(base_res.commit_sha, repo_url)})"
-      ),
-      (
-        "Experiment <br>"
-        f" ({markdown_formatter.format_commit_link(exp_res.commit_sha, repo_url)})"
-      ),
-      "Delta",
-      "Threshold",
-      "Status",
-    ]
-    sections.append(
-      markdown_formatter.format_table(rows, headers=headers, title=config_id)
-    )
 
   sections.append(f"**Global Status:** {'🟢 PASS' if global_success else '🔴 FAIL'}")
   return "\n\n".join(sections), global_success
