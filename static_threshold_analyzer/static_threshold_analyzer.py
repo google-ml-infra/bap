@@ -23,6 +23,7 @@ import sys
 from google.protobuf import json_format
 from bap_proto import benchmark_job_pb2
 from bap_proto import benchmark_result_pb2
+from bap_proto.common import run_status_pb2
 from static_threshold_analyzer.static_threshold_analyzer_lib import (
   StaticAnalyzer,
 )
@@ -122,6 +123,9 @@ def main():
   for config_id, job in matrix_map.items():
     if config_id in results:
       result = results[config_id]
+      if result.run_status == run_status_pb2.RunStatus.FAILURE:
+        logger.error("Benchmark '%s' reported run_status=FAILURE.", config_id)
+        global_success = False
       analyzer = StaticAnalyzer(list(job.metrics))
       analyzer.run_analysis(result)
       section_md, is_success = analyzer.generate_report_section(config_id)
@@ -137,11 +141,12 @@ def main():
 
   sections.append(f"**Global Status:** {'🟢 PASS' if global_success else '🔴 FAIL'}")
   report_content = "\n\n".join(sections)
+  args.output_file.parent.mkdir(parents=True, exist_ok=True)
   args.output_file.write_text(report_content)
   logger.info("Report written to %s", args.output_file)
 
   if not global_success:
-    logger.error("Regressions detected!")
+    logger.error("Benchmark failures or regressions detected!")
     sys.exit(1)
 
 

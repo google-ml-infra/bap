@@ -21,6 +21,7 @@ import logging
 from typing import TypedDict
 from bap_proto import benchmark_result_pb2
 from bap_proto.common import metric_pb2
+from bap_proto.common import run_status_pb2
 from utils import markdown_formatter
 from utils import metric_parser
 
@@ -49,10 +50,11 @@ class Evaluation(TypedDict):
   metric: str
   stat: str
   current: float
-  baseline: float
-  threshold: float
+  baseline: float | None
+  threshold: float | None
   unit: str
   is_regression: bool
+  has_comparison: bool
 
 
 def _is_regression(
@@ -62,7 +64,7 @@ def _is_regression(
   direction: metric_pb2.ImprovementDirection,
 ) -> bool:
   """Checks if a metric value constitutes a performance regression."""
-  tolerance = baseline * threshold
+  tolerance = abs(baseline) * threshold
 
   if direction == metric_pb2.ImprovementDirection.LESS:
     return current_value > (baseline + tolerance)
@@ -139,6 +141,7 @@ class StaticAnalyzer:
     self.metric_specs = metric_specs
     self.evaluations: list[Evaluation] = []
     self.has_regressions = False
+    self.run_failed = False
 
   @property
   def regressions(self) -> list[Regression]:
@@ -161,6 +164,9 @@ class StaticAnalyzer:
 
   def run_analysis(self, benchmark_result: benchmark_result_pb2.BenchmarkResult):
     """Run the threshold comparison."""
+    if benchmark_result.run_status == run_status_pb2.RunStatus.FAILURE:
+      self.run_failed = True
+
     result_map: ResultMap = {
       (stat.metric_name, metric_pb2.Stat.Name(stat.stat)): stat
       for stat in benchmark_result.stats
@@ -201,7 +207,7 @@ class StaticAnalyzer:
 
     Returns:
         A tuple containing (markdown_string, success), where success is True if
-        there are no regressions in this section.
+        the workload did not fail and there are no regressions in this section.
     """
     rows = []
     for item in self.evaluations:
@@ -219,6 +225,18 @@ class StaticAnalyzer:
       else:
         rows.append([name, curr, "-", "-", markdown_formatter.format_status(None)])
     headers = ["Metric", "Current", "Baseline", "Threshold", "Status"]
+    if self.run_failed:
+      header = markdown_formatter.format_header(config_id, level=3)
+      failure_note = (
+        "🔴 **Workload Failed:** Benchmark execution failed (`run_status: FAILURE`)."
+      )
+      if not rows:
+        return f"{header}\n\n{failure_note}", False
+      table_md = markdown_formatter.format_table(rows, headers=headers)
+      return (
+        f"{header}\n\n{failure_note} Partial results shown below:\n\n{table_md}",
+        False,
+      )
     return (
       markdown_formatter.format_table(rows, headers=headers, title=config_id),
       not self.has_regressions,
