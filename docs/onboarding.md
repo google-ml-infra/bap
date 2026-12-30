@@ -50,10 +50,9 @@ permissions:
 
 jobs:
   run_benchmarks:
-    uses: google-ml-infra/bap/.github/workflows/run_benchmarks.yml@<commit | branch | tag>
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@<commit | branch | tag>
     with:
       registry_file: "./my_registry.pbtxt"
-      bap_ref: <commit | branch | tag>
       publish_metrics: true
 ```
 
@@ -71,7 +70,7 @@ The reusable workflow supports the following inputs:
 | `benchmark_filter` | No | `""` | Regex to filter by benchmark name (e.g. `resnet.*`). |
 | `environment_filter` | No | `""` | Regex to filter by environment configuration ID (e.g. `a100.*`). |
 | `tag_filter` | No | `""` | Space-separated list of tags. Benchmarks and/or environment configs must match at least one (e.g. `gpu`). |
-| `bap_ref` | No | `main` | The branch, tag, or SHA of google-ml-infra/bap to use. For production, use the same stable tag or SHA that's used to pin the reusable workflow file version (e.g. "v1.5.0" for "google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@v1.5.0"). |
+| `bap_ref` | No | Auto-resolved | Optional override for the `google-ml-infra/bap` ref (auto-resolved from `uses:` by default). |
 | `job_id` | No | Random | A unique identifier for the top-level job (e.g. `e2e-test`). Used to namespace artifacts. If empty, a random ID is generated. |
 | `ab_mode` | No | `false` | If `true`, runs A/B comparison (baseline vs experiment) and generates an A/B report. |
 | `experiment_ref` | No | Current SHA / PR head | The git ref (SHA, branch, tag) of the user repository to benchmark, or the candidate ref in A/B mode. Defaults to current commit/branch. Useful when invoking against a specific commit. |
@@ -116,7 +115,7 @@ We provide standard workload executors for Python and Bazel, but you are fully e
 
 #### Workload inputs
 
-You can define base inputs in the `workload.action_inputs` block of the benchmark registry and environment-specific overrides or extensions in the `environment_configs.workload_action_inuts` block.
+You can define base inputs in the `workload.action_inputs` block of the benchmark registry and environment-specific overrides or extensions in the `environment_configs.workload_action_inputs` block.
 
 For our standard executors, we support "extension" inputs (suffixed with `_hw`) that allow you to append flags instead of overwriting them.
 
@@ -124,8 +123,8 @@ Note: The platform performs a simple dictionary merge on inputs. If a key in `en
 
 #### Python Executor
 
-- Local reference: `./ml_actions/./actions/workload_executors/python`
-- Remote reference: `google-ml-infra/bap/./actions/workload_executors/python@<commit-sha>`
+- Local reference: `./ml_actions/actions/workload_executors/python`
+- Remote reference: `google-ml-infra/bap/actions/workload_executors/python@<commit-sha>`
 
 | Input | Required | Description |
 | :--- | :--- | :--- |
@@ -140,19 +139,19 @@ Note: The platform performs a simple dictionary merge on inputs. If a key in `en
 
 #### Bazel Executor
 
-- Local reference: `./ml_actions/./actions/workload_executors/bazel`
-- Remote reference: `google-ml-infra/bap/./actions/workload_executors/bazel@<commit-sha>`
+- Local reference: `./ml_actions/actions/workload_executors/bazel`
+- Remote reference: `google-ml-infra/bap/actions/workload_executors/bazel@<commit-sha>`
 
 | Input | Required | Description |
 | :--- | :--- | :--- |
 | `target` | **Yes** | The Bazel target to run (e.g. //benchmarks:my_test). |
 | `bazel_run_flags` | No | Base flags to pass to the bazel run command. |
-| `bazel_run_flags_hw` | No | Base flags to pass to the bazel run command. |
-| `runtime_flags` | No | Base runtime flags passed to the binary.
+| `bazel_run_flags_hw` | No | Hardware-specific Bazel run flags, appended to `bazel_run_flags`. |
+| `runtime_flags` | No | Base runtime flags passed to the binary. |
 | `runtime_flags_hw` | No | Hardware-specific runtime flags, appended to runtime_flags. |
 | `teardown` | No | If `"true"`, runs `bazel clean --expunge` at the end of the run to reclaim the entire output base (including caches and external repos). |
 
-**Note for Multi-Host Workloads**: If your benchmark runs in a multi-host distributed environment (e.g., multi-node TPU K8s JobSets), Bazel strips out Kubernetes networking variables by default. You must explicitly pass these variables into the sandbox so your script can read them. Add `--action_env=JOB_COMPLETION_INDEX` to your `bazel_run_flags` to expose the pod rank, along with any other custom distributed coordination variables (e.g., `--action_env=JAX_COORDINATOR_ADDRESS`).
+**Note for Multi-Host Workloads**: If your benchmark runs in a multi-host distributed environment (e.g., multi-node TPU K8s JobSets), Bazel strips out environment variables by default. The Bazel executor automatically passes `--action_env=JOB_COMPLETION_INDEX` so your script can read the pod rank, but you must explicitly pass any other custom distributed coordination variables in `bazel_run_flags` (e.g., `--action_env=JAX_COORDINATOR_ADDRESS`).
 
 #### Custom Executor
 
@@ -183,7 +182,7 @@ benchmarks {
 
   workload {
     # Point to the standard Bazel executor
-    action: "./ml_actions/./actions/workload_executors/bazel"
+    action: "./ml_actions/actions/workload_executors/bazel"
 
     action_inputs { key: "target" value: "//my_project:my_benchmark_binary" }
 
@@ -239,7 +238,7 @@ benchmarks {
 
   workload {
     # Point to the standard Python executor using the local path
-    action: "./ml_actions/./actions/workload_executors/python"
+    action: "./ml_actions/actions/workload_executors/python"
 
     # Base inputs
     action_inputs { key: "script_path" value: "./scripts/run_pallas.py" }
@@ -281,7 +280,7 @@ benchmarks {
     }
 
     stats {
-      stat: MIN
+      stat: MEDIAN
     }
   }
 }
@@ -521,7 +520,7 @@ Set `ab_mode: true` in your workflow file. You can also specify a custom baselin
 ```yaml
 jobs:
   run_benchmarks:
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yml@main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@main
     with:
       registry_file: "./my_registry.pbtxt"
       ab_mode: true # Enable A/B testing
