@@ -29,8 +29,8 @@ Environment Variables:
 
 import base64
 import binascii
+from collections.abc import Mapping
 import functools
-import json
 import logging
 import os
 from cloudevents.http import CloudEvent
@@ -77,7 +77,8 @@ def get_team_github_repo() -> str:
   repo = os.environ.get("TEAM_GITHUB_REPO")
   if not repo:
     raise ValueError("TEAM_GITHUB_REPO environment variable is required")
-  if not "/" in repo or len(repo.split("/")) != 2:
+  parts = repo.split("/")
+  if len(parts) != 2 or not all(parts) or any(ch.isspace() for ch in repo):
     raise ValueError("team_github_repo must be in format org/repo")
   return repo
 
@@ -89,7 +90,7 @@ def get_project_id() -> str | None:
       The GCP project ID string, or None if not set.
   """
   # bq client selects the project id from default credentials if not provided.
-  return os.environ.get("PROJECT_ID")
+  return os.environ.get("PROJECT_ID") or None
 
 
 @functools.cache
@@ -99,7 +100,7 @@ def get_bq_client() -> bigquery.Client:
   Returns:
       A bigquery.Client instance.
   """
-  return bigquery.Client()
+  return bigquery.Client(project=get_project_id())
 
 
 @functools.cache
@@ -124,11 +125,23 @@ def subscribe(cloud_event: CloudEvent) -> None:
           invalid, proto parsing fails, or validation fails.
       RuntimeError: If inserting rows into BigQuery encounters errors.
   """
-  if "message" not in cloud_event.data or "data" not in cloud_event.data["message"]:
+  event_data = cloud_event.data
+  if not isinstance(event_data, Mapping):
+    raise ValueError("No data in event")
+
+  message = event_data.get("message")
+  if not isinstance(message, Mapping) or "data" not in message:
+    raise ValueError("No data in event")
+
+  raw_data = message["data"]
+  if not isinstance(raw_data, (str, bytes)):
     raise ValueError("No data in event")
 
   github_repo = get_team_github_repo()
-  repo_attr = cloud_event.data["message"].get("attributes", {}).get("repo")
+  attributes = message.get("attributes")
+  if attributes is not None and not isinstance(attributes, Mapping):
+    raise ValueError("Event message attributes must be a mapping")
+  repo_attr = (attributes or {}).get("repo")
   if repo_attr != github_repo:
     logger.warning(
       "Discarding message: repo attribute '%s' does not match TEAM_GITHUB_REPO '%s'",
@@ -138,17 +151,18 @@ def subscribe(cloud_event: CloudEvent) -> None:
     return
 
   try:
-    pubsub_message = base64.b64decode(cloud_event.data["message"]["data"]).decode(
-      "utf-8"
-    )
-  except binascii.Error as e:
+    decoded_bytes = base64.b64decode(raw_data, validate=True)
+  except (binascii.Error, ValueError) as e:
     raise ValueError(f"Failed to base64 decode pubsub message: {e}") from e
-  except (UnicodeDecodeError, json.JSONDecodeError) as e:
+
+  try:
+    pubsub_message = decoded_bytes.decode("utf-8")
+  except UnicodeDecodeError as e:
     raise ValueError(f"Failed to decode or parse pubsub message: {e}") from e
 
   bm_result = benchmark_result_pb2.BenchmarkResult()
   try:
-    json_format.Parse(pubsub_message, bm_result, ignore_unknown_fields=False)
+    json_format.Parse(pubsub_message, bm_result, ignore_unknown_fields=True)
   except json_format.ParseError as e:
     raise ValueError(f"Failed to parse BenchmarkResult proto: {e}") from e
 
@@ -158,12 +172,11 @@ def subscribe(cloud_event: CloudEvent) -> None:
     raise ValueError(f"Validation failed: {e}") from e
 
   dataset_id = get_dataset_id()
-  if not dataset_id:
-    # Infer dataset from github_repo if not provided
-    raise ValueError("DATASET_ID env variable is required")
 
   bq_client = get_bq_client()
   project_id = get_project_id() or bq_client.project
+  if not project_id:
+    raise ValueError("GCP project ID could not be determined")
   table_id = f"{project_id}.{dataset_id}.raw_benchmark_results"
 
   row_to_insert = {
